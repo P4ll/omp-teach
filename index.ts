@@ -155,7 +155,7 @@ export default function teach(pi: ExtensionAPI) {
   const seen: Pins = new Map()
   const cancelled = new Set<string>()
   let current: Lesson | undefined
-  let last: { root: string; state: LessonState; stale: boolean } | undefined
+  let lastClosed: { root: string; state: LessonState; stale: boolean } | undefined
   let turn: 'route' | 'panel' | undefined
 
   function lesson(ctx: ExtensionContext, root: string, state: LessonState, preparing: boolean, stale = false) {
@@ -189,7 +189,7 @@ export default function teach(pi: ExtensionAPI) {
       stopped = true
       const owned = questionType || current?.preparing
       if (pending && questionType) cancelled.add(questionType)
-      if (connected) last = { root, state, stale: stale || !!edit }
+      if (connected) lastClosed = { root, state, stale: stale || !!edit }
       current = undefined
       ctx.clearTimer(timer)
       ready('Разбор закрыт. Не открывай его заново.')
@@ -236,10 +236,9 @@ export default function teach(pi: ExtensionAPI) {
         if (stopped) return
         job.result = result
         log(result.error ? `✗ Правка не завершена: ${result.error}` : `✓ Правка завершена.${result.answer ? ' ' + result.answer : ''}`)
-        if (pending) {
-          log('Результат появится в Neovim после ответа в основной сессии.')
-          send({ type: 'edit_waiting', request: job.request })
-        } else publishEdit()
+        if (!pending) return publishEdit()
+        log('Результат появится в Neovim после ответа в основной сессии.')
+        send({ type: 'edit_waiting', request: job.request })
       })
     }
 
@@ -318,9 +317,11 @@ export default function teach(pi: ExtensionAPI) {
           if (!connected) return
           if (msg.type === 'stop') close(true)
           if (msg.type === 'question' || msg.type === 'dive' || msg.type === 'edit') ask(msg)
-          if (!pending && msg.type === 'position' && Number.isSafeInteger(msg.index) && frame.steps[msg.index - 1]) {
+          if (!pending && msg.type === 'position' && Number.isSafeInteger(msg.index)) {
+            const step = frame.steps[msg.index - 1]
+            if (!step) return
             frame.index = msg.index
-            activity?.position(frame.steps[frame.index - 1].file)
+            activity?.position(step.file)
           }
           if (!pending && msg.type === 'back' && frames.length > 1) {
             frames.pop()
@@ -445,11 +446,11 @@ export default function teach(pi: ExtensionAPI) {
       const calls = new Map<string, string>()
       const unsubscribe = session.subscribe(event => {
         if (event.type === 'tool_execution_start') {
-          const args = event.args
-          const detail = event.toolName === 'bash' ? args?.i : args?.path ?? args?.file
-          const label = typeof detail === 'string' && detail ? `${event.toolName} · ${detail.slice(0, 200)}` : event.toolName
-          calls.set(event.toolCallId, label)
-          log(`→ ${label}`)
+          const { args, toolName, toolCallId } = event
+          const detail = toolName === 'bash' ? args?.i : args?.path ?? args?.file
+          const callLabel = typeof detail === 'string' && detail ? `${toolName} · ${detail.slice(0, 200)}` : toolName
+          calls.set(toolCallId, callLabel)
+          log(`→ ${callLabel}`)
         } else if (event.type === 'tool_execution_end') {
           log(`${event.isError ? '✗' : '✓'} ${calls.get(event.toolCallId) ?? event.toolName}`)
           calls.delete(event.toolCallId)
@@ -547,7 +548,13 @@ export default function teach(pi: ExtensionAPI) {
     }
   })
   for (const event of ['session_shutdown', 'session_switch', 'session_branch', 'session_tree', 'session_clear'] as const) {
-    pi.on(event, () => { turn = undefined; seen.clear(); current?.close(); last = undefined; cancelled.clear() })
+    pi.on(event, () => {
+      turn = undefined
+      seen.clear()
+      current?.close()
+      lastClosed = undefined
+      cancelled.clear()
+    })
   }
   pi.registerCommand('teach-save', {
     description: 'Сохранить текущий разбор с позицией и ответами',
@@ -575,16 +582,18 @@ export default function teach(pi: ExtensionAPI) {
       try {
         const root = realpathSync(ctx.cwd)
         const requested = args.trim()
-        if (!requested && last?.root === root) {
+        const remembered = !requested && lastClosed?.root === root ? lastClosed : undefined
+        let state: LessonState
+        if (remembered) {
           // An interrupted edit may have changed the source; reopen it without showing old explanations.
-          const state = last.stale ? last.state : restore(root, snapshot(last.state))
-          current = lesson(ctx, root, state, false, last.stale)
+          state = remembered.stale ? remembered.state : restore(root, snapshot(remembered.state))
         } else {
           const ids = savedIds(root)
-          const id = requested || ids[0]
-          if (!id || !ids.includes(id)) return ctx.ui.notify('Разбор не найден. См. /teach-list.', 'warning')
-          current = lesson(ctx, root, restore(root, load(root, id, z)), false)
+          const id = requested ? ids.find(id => id === requested) : ids[0]
+          if (!id) return ctx.ui.notify('Разбор не найден. См. /teach-list.', 'warning')
+          state = restore(root, load(root, id, z))
         }
+        current = lesson(ctx, root, state, false, remembered?.stale)
         ctx.ui.notify(await current.opened, 'info')
       } catch (error) { ctx.ui.notify(String(error), 'error') }
     },

@@ -157,10 +157,12 @@ def run(tmp, in_orca=False):
                         viewer.connect(path)
                         with viewer.makefile(encoding='utf-8') as activity:
                             output = []
-                            while not any('✓ teach_refresh' in line for line in output):
-                                line = activity.readline()
-                                assert line, output
+                            for line in activity:
                                 output.append(line)
+                                if '✓ teach_refresh' in line:
+                                    break
+                            else:
+                                raise AssertionError(output)
                             trace = ''.join(output)
                             assert '→ read · route.py' in trace and '✓ bash · Checking login source' in trace, trace
                             assert '✗ bash · Checking missing file' in trace and 'not for display' not in trace, trace
