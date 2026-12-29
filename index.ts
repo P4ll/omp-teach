@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer, type Socket } from 'node:net'
+import { createServer, type Server, type Socket } from 'node:net'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 import type { AssistantMessage } from '@oh-my-pi/pi-ai'
 
-import { fragment, load, restore, save, savedIds, source, type Fragment, type Frame, type LessonState, type Range, type Route } from './routes'
+import { fragment, load, restore, save, savedIds, snapshot, source, type Fragment, type Frame, type LessonState, type Range, type Route } from './routes'
 
 type PanelRequest = { index: number; request: number; question: string }
 type Question = PanelRequest & { type: 'question' | 'dive'; first: number; preset?: boolean }
@@ -14,6 +14,7 @@ type EditRequest = PanelRequest & { type: 'edit'; target: Range & { title: strin
 type Pins = Map<string, Map<number, string>>
 type EditResult = { reload?: true; frames?: Fragment[][]; answer?: string; error?: string }
 type EditJob = { request: number; frames: Frame[]; controller: AbortController; result?: EditResult }
+type EditActivity = { log(text: string): void; position(file: string): void; close(): void }
 type Lesson = {
   opened: Promise<string>
   readonly answering: boolean
@@ -79,6 +80,69 @@ function launch(linked: string | undefined, socket: string, command: string, fai
   }
 }
 
+function activityLine(text: string) {
+  return text.slice(0, 240).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, ' ')
+}
+
+function editActivity(ctx: ExtensionContext, dir: string, file: string): EditActivity {
+  const title = 'Teach · Работа агента'
+  let location = activityLine(`Текущий файл: ${file}`)
+  const lines: string[] = []
+  const terminal = process.env.ORCA_TERMINAL_HANDLE
+  let viewer: Socket | undefined
+  let server: Server | undefined
+  let closed = false
+  const updateWidget = () => {
+    const visible = !closed && (!viewer || viewer.destroyed)
+    ctx.ui.setWidget('teach-edit', visible ? [title, location, ...lines.slice(-5)] : undefined)
+  }
+  function showLine(line: string) {
+    if (!viewer || viewer.destroyed) updateWidget()
+    else if (viewer.writableLength < 64 * 1024) viewer.write(line + '\n')
+  }
+  if (terminal) {
+    const path = dir + '/activity'
+    server = createServer(client => {
+      if (closed || viewer) return client.destroy()
+      viewer = client
+      client.on('error', () => client.destroy())
+      client.on('close', () => { if (!closed) updateWidget() })
+      client.write([title, location, ...lines, ''].join('\n'))
+      updateWidget()
+    })
+    // The OMP widget is already showing progress if Orca is unavailable.
+    server.on('error', () => {})
+    server.listen(path, () => {
+      if (closed) return
+      execFile(process.env.ORCA_CLI_COMMAND || 'orca', [
+        'terminal', 'split', '--environment', 'local', '--terminal', terminal, '--direction', 'vertical',
+        '--command', `exec /usr/bin/nc -d -U ${path}`,
+      ], { timeout: 8000 }, () => {})
+    })
+  }
+  return {
+    log(text: string) {
+      // Never forward control sequences, tool payloads, or unbounded output to a terminal.
+      const line = activityLine(text)
+      if (lines.length === 32) lines.shift()
+      lines.push(line)
+      showLine(line)
+    },
+    position(file: string) {
+      const next = activityLine(`Текущий файл: ${file}`)
+      if (next === location) return
+      location = next
+      showLine(location)
+    },
+    close() {
+      closed = true
+      server?.close()
+      viewer?.end()
+      updateWidget()
+    },
+  }
+}
+
 const result = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} })
 const label = (text: string) => ({ render: () => [text] })
 
@@ -91,9 +155,10 @@ export default function teach(pi: ExtensionAPI) {
   const seen: Pins = new Map()
   const cancelled = new Set<string>()
   let current: Lesson | undefined
+  let last: { root: string; state: LessonState; stale: boolean } | undefined
   let turn: 'route' | 'panel' | undefined
 
-  function lesson(ctx: ExtensionContext, root: string, state: LessonState, preparing: boolean) {
+  function lesson(ctx: ExtensionContext, root: string, state: LessonState, preparing: boolean, stale = false) {
     const { frames, topic } = state
     let frame = frames[frames.length - 1]
     const dir = mkdtempSync('/tmp/omp-teach-')
@@ -104,7 +169,7 @@ export default function teach(pi: ExtensionAPI) {
     let connected = false
     let branch: Fragment[] | undefined
     let edit: EditJob | undefined
-    let stale = false
+    let activity: EditActivity | undefined
     let pending: Question | undefined
     let questionType = ''
     let stopped = false
@@ -124,13 +189,15 @@ export default function teach(pi: ExtensionAPI) {
       stopped = true
       const owned = questionType || current?.preparing
       if (pending && questionType) cancelled.add(questionType)
+      if (connected) last = { root, state, stale: stale || !!edit }
       current = undefined
       ctx.clearTimer(timer)
       ready('Разбор закрыт. Не открывай его заново.')
       peer?.end()
       server.close()
-      rmSync(dir, { recursive: true, force: true })
       edit?.controller.abort()
+      activity?.close()
+      rmSync(dir, { recursive: true, force: true })
       if (owned && cancel) ctx.abort()
       pending = undefined
     }
@@ -151,6 +218,7 @@ export default function teach(pi: ExtensionAPI) {
         old.steps = steps
       })
       edit = undefined
+      activity?.position(frame.steps[frame.index - 1].file)
       send({ type: 'edit_result', request, ...result })
     }
 
@@ -160,11 +228,18 @@ export default function teach(pi: ExtensionAPI) {
       if (!selected.success) return send({ type: 'edit_result', request: q.request, error: 'Не удалось определить исходный шаг правки.' })
       const job: EditJob = { request: q.request, frames: [...frames], controller: new AbortController() }
       edit = job
-      void runEdit(ctx, root, topic, job.frames, { ...q, target: selected.data }, job.controller.signal).then(result => {
+      const { log } = activity ??= editActivity(ctx, dir, frame.steps[frame.index - 1].file)
+      log(`▶ Правка ${selected.data.file}:${selected.data.first}`)
+      void runEdit(ctx, root, topic, job.frames, { ...q, target: selected.data }, job.controller.signal, text => {
+        if (!stopped) log(text)
+      }).then(result => {
         if (stopped) return
         job.result = result
-        if (pending) send({ type: 'edit_waiting', request: job.request })
-        else publishEdit()
+        log(result.error ? `✗ Правка не завершена: ${result.error}` : `✓ Правка завершена.${result.answer ? ' ' + result.answer : ''}`)
+        if (pending) {
+          log('Результат появится в Neovim после ответа в основной сессии.')
+          send({ type: 'edit_waiting', request: job.request })
+        } else publishEdit()
       })
     }
 
@@ -243,7 +318,10 @@ export default function teach(pi: ExtensionAPI) {
           if (!connected) return
           if (msg.type === 'stop') close(true)
           if (msg.type === 'question' || msg.type === 'dive' || msg.type === 'edit') ask(msg)
-          if (!pending && msg.type === 'position' && Number.isSafeInteger(msg.index) && frame.steps[msg.index - 1]) frame.index = msg.index
+          if (!pending && msg.type === 'position' && Number.isSafeInteger(msg.index) && frame.steps[msg.index - 1]) {
+            frame.index = msg.index
+            activity?.position(frame.steps[frame.index - 1].file)
+          }
           if (!pending && msg.type === 'back' && frames.length > 1) {
             frames.pop()
             frame = frames[frames.length - 1]
@@ -252,7 +330,7 @@ export default function teach(pi: ExtensionAPI) {
           finish(undefined, 'Ошибка связи с Neovim. Повторите вопрос.')
         }
       })
-      send({ root, topic, ...frame, parents: frames.slice(0, -1), queuedEdits: true })
+      send({ root, topic, ...frame, parents: frames.slice(0, -1), queuedEdits: true, stale })
     })
     server.on('error', err => { ready(`Ошибка локального канала: ${err.message}`); close() })
     server.listen(socket, async () => {
@@ -315,7 +393,9 @@ export default function teach(pi: ExtensionAPI) {
     parameters: z.object(range),
   }
 
-  async function runEdit(ctx: ExtensionContext, root: string, topic: string, frames: Frame[], q: EditRequest, signal: AbortSignal): Promise<EditResult> {
+  async function runEdit(
+    ctx: ExtensionContext, root: string, topic: string, frames: Frame[], q: EditRequest, signal: AbortSignal, log: (line: string) => void,
+  ): Promise<EditResult> {
     let reload: true | undefined
     try {
       const active = new Set(pi.getActiveTools())
@@ -362,8 +442,20 @@ export default function teach(pi: ExtensionAPI) {
         ],
       })
       let final: AssistantMessage | undefined
+      const calls = new Map<string, string>()
       const unsubscribe = session.subscribe(event => {
-        if (event.type === 'message_end' && event.message.role === 'assistant') final = event.message
+        if (event.type === 'tool_execution_start') {
+          const args = event.args
+          const detail = event.toolName === 'bash' ? args?.i : args?.path ?? args?.file
+          const label = typeof detail === 'string' && detail ? `${event.toolName} · ${detail.slice(0, 200)}` : event.toolName
+          calls.set(event.toolCallId, label)
+          log(`→ ${label}`)
+        } else if (event.type === 'tool_execution_end') {
+          log(`${event.isError ? '✗' : '✓'} ${calls.get(event.toolCallId) ?? event.toolName}`)
+          calls.delete(event.toolCallId)
+        } else if (event.type === 'message_end' && event.message.role === 'assistant') {
+          final = event.message
+        }
       })
       const abort = () => { void session.abort() }
       signal.addEventListener('abort', abort, { once: true })
@@ -454,8 +546,8 @@ export default function teach(pi: ExtensionAPI) {
       current.finish(answer, msg?.stopReason === 'error' ? providerError(msg.errorMessage) : undefined)
     }
   })
-  for (const event of ['session_shutdown', 'session_switch', 'session_branch', 'session_tree'] as const) {
-    pi.on(event, () => { turn = undefined; seen.clear(); current?.close(); cancelled.clear() })
+  for (const event of ['session_shutdown', 'session_switch', 'session_branch', 'session_tree', 'session_clear'] as const) {
+    pi.on(event, () => { turn = undefined; seen.clear(); current?.close(); last = undefined; cancelled.clear() })
   }
   pi.registerCommand('teach-save', {
     description: 'Сохранить текущий разбор с позицией и ответами',
@@ -477,16 +569,22 @@ export default function teach(pi: ExtensionAPI) {
     },
   })
   pi.registerCommand('teach-resume', {
-    description: 'Продолжить последний разбор или указанный по ID',
+    description: 'Переоткрыть разбор этой сессии или загрузить сохранённый по ID',
     handler: async (args, ctx) => {
       if (current || !ctx.isIdle()) return ctx.ui.notify('Завершите текущий запрос и закройте разбор через /teach-stop.', 'warning')
       try {
         const root = realpathSync(ctx.cwd)
-        const ids = savedIds(root)
-        const id = args.trim() || ids[0]
-        if (!id || !ids.includes(id)) return ctx.ui.notify('Разбор не найден. См. /teach-list.', 'warning')
-        const state = restore(root, load(root, id, z))
-        current = lesson(ctx, root, state, false)
+        const requested = args.trim()
+        if (!requested && last?.root === root) {
+          // An interrupted edit may have changed the source; reopen it without showing old explanations.
+          const state = last.stale ? last.state : restore(root, snapshot(last.state))
+          current = lesson(ctx, root, state, false, last.stale)
+        } else {
+          const ids = savedIds(root)
+          const id = requested || ids[0]
+          if (!id || !ids.includes(id)) return ctx.ui.notify('Разбор не найден. См. /teach-list.', 'warning')
+          current = lesson(ctx, root, restore(root, load(root, id, z)), false)
+        }
         ctx.ui.notify(await current.opened, 'info')
       } catch (error) { ctx.ui.notify(String(error), 'error') }
     },

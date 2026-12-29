@@ -169,8 +169,9 @@ end
 local function draw(s, focus)
   local step = s.steps[s.index]
   local first = s.first or step.first
+  local location = s.invalid and (step.file .. '  ') or 'Строки '
   local lines = { ('Шаг %d из %d  ·  %s'):format(s.index, #s.steps, step.title:gsub('[\r\n]', ' ')),
-    ('%s  %d–%d'):format(step.file, first, first + #step.lines - 1), '' }
+    ('%s%d–%d'):format(location, first, first + #step.lines - 1), '' }
   local top = 1
   local function add(text)
     vim.list_extend(lines, vim.split(text, '\n', { plain = true }))
@@ -237,6 +238,8 @@ local function code_buffer(s, buf)
   end
   local wo = vim.wo[s.code]
   wo.number, wo.signcolumn, wo.foldenable = true, 'yes', false
+  wo.winbar = buf ~= s.empty
+    and ' Файл: %<%{luaeval("vim.fs.relpath(vim.w.omp_teach_root, _A) or _A", expand("%:p"))}' or ''
 end
 
 local function invalidate(s, message)
@@ -455,7 +458,7 @@ local prompts = {
 
 local function start(s, msg)
   s.id, s.root, s.parents, s.editable = msg.id, msg.root, msg.parents or {}, msg.queuedEdits
-  s.index = msg.index or 1
+  s.index, s.stale = msg.index or 1, msg.stale
   s.steps = route(msg.steps, s.index)
   for _, parent in ipairs(s.parents) do route(parent.steps, parent.index) end
   s.home, s.homebuf, s.view = api.nvim_get_current_win(), api.nvim_get_current_buf(), vim.fn.winsaveview()
@@ -467,6 +470,7 @@ local function start(s, msg)
   s.empty = api.nvim_create_buf(false, true)
   vim.bo[s.empty].modifiable, vim.bo[s.empty].bufhidden = false, 'hide'
   s.code = api.nvim_open_win(s.empty, false, { split = 'above', win = s.panel })
+  vim.w[s.code].omp_teach_root = s.root
   api.nvim__ns_set(ns, { wins = { s.code } })
   local function resize()
     if not api.nvim_win_is_valid(s.panel) then return end

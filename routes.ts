@@ -48,15 +48,19 @@ function directory(root: string) {
   return dir
 }
 
-export function save(root: string, state: LessonState) {
-  const dir = directory(root)
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const id = new Date().toISOString().replace(/[-:.TZ]/g, '') + '-' + randomUUID().slice(0, 8)
+export function snapshot(state: LessonState): SavedLesson {
   const frames = state.frames.map(({ steps, index }) => ({ index, steps: steps.map(step => {
     const { file, title, explanation, history } = step
     return { file, title, explanation, history, marks: step.lines.map(hash), context: context(step) }
   }) }))
-  writeFileSync(join(dir, id + '.json'), JSON.stringify({ topic: state.topic, frames }), { mode: 0o600, flag: 'wx' })
+  return { topic: state.topic, frames }
+}
+
+export function save(root: string, state: LessonState) {
+  const dir = directory(root)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const id = new Date().toISOString().replace(/[-:.TZ]/g, '') + '-' + randomUUID().slice(0, 8)
+  writeFileSync(join(dir, id + '.json'), JSON.stringify(snapshot(state)), { mode: 0o600, flag: 'wx' })
   return id
 }
 
