@@ -120,7 +120,19 @@ local function buttons(s)
   if width < 85 then labels = { 'q Стоп', last and finish or 'Enter Далее', '? Вопрос', 'BS', 'Tab' } end
   if width < 56 then labels = { 'q', last and (#s.parents > 0 and 'Enter К вызову' or 'Enter Конец') or 'Enter', '?', 'BS', 'Tab' } end
   if width < 32 then labels = { 'q', 'Enter', '?' } end
-  if s.editable then labels[6] = width < 85 and 'f' or 'f Правка' end
+  if s.editable then
+    local compact = width < 100
+    if s.edit then
+      labels[6] = s.edit.waiting and (compact and 'f↳' or 'f Ждёт ответа') or (compact and 'f…' or 'f В работе')
+    elseif s.queue_pause then
+      labels[6] = compact and 'fⅡ' or 'f Пауза'
+    elseif s.edit_report then
+      labels[6] = s.edit_report.error and (compact and 'f!' or 'f Ошибка') or (compact and 'f✓' or 'f Готово')
+    else
+      labels[6] = width < 85 and 'f' or 'f Правка'
+    end
+    if #s.edit_queue > 0 then labels[6] = labels[6] .. ' +' .. #s.edit_queue end
+  end
   if s.buf then labels[7] = width < 85 and 'c' or 'c Код' end
   local parts = {}
   for n = 1, 7 do
@@ -168,25 +180,34 @@ local function draw(s, focus)
     if pair == focus then top = #lines + 1 end
     add(text)
   end
+  if s.edit then
+    local status = s.edit.waiting and 'Результат правки ждёт ответа на вопрос: ' or 'Агент выполняет правку: '
+    add(status .. s.edit.question)
+  end
+  if #s.edit_queue > 0 then
+    add(('Правок в очереди: %d'):format(#s.edit_queue))
+    if s.queue_pause then add('Очередь на паузе. Сначала сохраните буфер: ' .. s.queue_pause) end
+  end
+  if s.edit_report then
+    local report = s.edit_report
+    if report.error then
+      local retry = not s.edit and #s.edit_queue == 0 and '  f — повторить' or ''
+      add('Правка не завершена: ' .. report.error .. retry)
+    else
+      add('Правка завершена.')
+      if report.answer and report.answer ~= '' then add(report.answer) end
+    end
+  end
+  if s.edit_warning then add(s.edit_warning) end
+  if s.stale then add('Показ устарел. f — запросить обновление разбора.') end
   if s.invalid then
     add(s.invalid .. ' r — проверить снова; если не помогло, запустите разбор заново.')
   elseif not s.stale then
     add(step.explanation)
     for _, pair in ipairs(step.history) do exchange(pair, pair.answer) end
   end
-  if s.stale then add('Показ устарел. f — запросить обновление разбора.') end
-  if s.edit_warning then add(s.edit_warning) end
-  if s.edit then add('Правка в фоне: ' .. s.edit.question) end
-  if #s.edit_queue > 0 then
-    add(('Правок в очереди: %d'):format(#s.edit_queue))
-    if s.queue_pause then add('Очередь на паузе. Сначала сохраните буфер: ' .. s.queue_pause) end
-  end
-  if s.edit_report then
-    add(s.edit_report.error and ('Правка: ' .. s.edit_report.error .. '  f — повторить')
-      or (s.edit_report.answer or 'Правка завершена.'))
-  end
   if step.failure then
-    local retry = ({ dive = 'g', question = '?', edit = 'f' })[step.failure.type]
+    local retry = step.failure.type == 'dive' and 'g' or '?'
     exchange(step.failure, step.failure.error .. '  ' .. retry .. ' — повторить')
   end
   if s.pending then
@@ -309,12 +330,13 @@ local function ask(s, kind, question, preset)
     local idle = not s.edit and not s.edit_queue[1]
     s.edit_queue[#s.edit_queue + 1] = { steps = s.steps, index = s.index, question = question }
     next_edit(s)
-    if idle and s.queue_pause then
-      step.failure = { type = kind, question = question, error = 'Сначала сохраните буфер: ' .. s.queue_pause }
-      s.edit_queue[1], s.queue_pause = nil, nil
-      return draw(s, step.failure)
+    if idle then
+      s.edit_report = nil
+      if s.queue_pause then
+        s.edit_report = { question = question, error = 'Сначала сохраните буфер: ' .. s.queue_pause }
+        s.edit_queue[1], s.queue_pause = nil, nil
+      end
     end
-    if idle then s.edit_report = nil end
     return draw(s, s.pending)
   end
   s.request = s.request + 1
@@ -551,6 +573,13 @@ local function receive(s, line)
   if not s.id then return start(s, msg) end
   if msg.id ~= s.id then return end
   if msg.type == 'edit_result' then return finish_edit(s, msg) end
+  if msg.type == 'edit_waiting' then
+    if s.edit and msg.request == s.edit.request then
+      s.edit.waiting = true
+      draw(s, s.pending)
+    end
+    return
+  end
   local pending = s.pending
   if not pending or msg.request ~= pending.request or msg.index ~= s.index then return end
   s.pending = nil

@@ -163,7 +163,8 @@ export default function teach(pi: ExtensionAPI) {
       void runEdit(ctx, root, topic, job.frames, { ...q, target: selected.data }, job.controller.signal).then(result => {
         if (stopped) return
         job.result = result
-        publishEdit()
+        if (pending) send({ type: 'edit_waiting', request: job.request })
+        else publishEdit()
       })
     }
 

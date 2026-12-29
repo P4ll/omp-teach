@@ -222,11 +222,16 @@ def run(tmp, in_orca=False):
             assert started.get(timeout=8) == 'waiting'
             send('back')
             send('position', index=1)
-            replies(write, {'text': 'restored'})
+            waiting, answering = signal_pipe('question-waiting')
+            replies(write, {'text': 'restored', 'hold': True, 'waiting': waiting})
             send('question', index=1, request=2, first=4, question='Explain while the edit agent is busy')
+            assert answering.get(timeout=8) == 'waiting'
+            edit_plan.write_text('release')
+            waiting = json.loads(data.readline())
+            assert waiting == {'id': route['id'], 'type': 'edit_waiting', 'request': 1}, waiting
+            plan.write_text('release')
             assert json.loads(data.readline())['answer'] == 'restored'
             until('agent_end')
-            edit_plan.write_text('release')
             refreshed = json.loads(data.readline())
             assert refreshed['type'] == 'edit_result' and refreshed['request'] == 1 and 'error' not in refreshed, refreshed
             parent, child = refreshed['frames']

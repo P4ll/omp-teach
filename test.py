@@ -438,26 +438,36 @@ def live_edits(server):
     click('f Правка')
     wait('vim.fn.mode()=="i"')
     key('Исправь код<CR>')
-    panel('Сначала сохраните буфер')
+    screen_has('f Ошибка')
+    screen_has('Сначала сохраните буфер')
     assert lua('local b=...; return {vim.bo[b].modified,vim.api.nvim_buf_get_lines(b,0,1,false)[1]}', other_buf) == [True, 'UNSAVED']
     lua("local b=...; vim.api.nvim_buf_call(b,function() vim.cmd.write() end)", other_buf)
     key('f<CR>')
     q = receive()
     assert (q['type'], q['question'], q['request'], q['target']['first']) == ('edit', 'Исправь код', 1, 2), q
-    panel('Правка в фоне')
+    screen_has('Агент выполняет правку: Исправь код')
     key('?Почему?<CR>')
     explanation = receive()
     assert (explanation['type'], explanation['request']) == ('question', 2), explanation
-    answer(conn, explanation, answer='Объяснение во время правки')
-    panel('Объяснение во время правки')
-    panel('Правка в фоне')
+    answer(conn, explanation, answer='Объяснение во время правки\n' + 'Подробности\n' * 20)
+    screen_has('Объяснение во время правки')
+    screen_has('Агент выполняет правку', visible=False)
+    screen_has('f В работе')
+    resize(20, 42)
+    screen_has('f…')
     key('fВторая правка<CR>')
-    panel('Правок в очереди: 1')
+    screen_has('f… +1')
+    resize(32, 100)
     key('<BS>')
     back(receive, 1)
     panel('Разбираем: Родитель')
     key('fТретья правка<CR>')
-    panel('Правок в очереди: 2')
+    screen_has('f В работе +2')
+    key('?Как будет выглядеть код?<CR>')
+    explanation = receive()
+    answer(conn, q, type='edit_waiting')
+    screen_has('f Ждёт ответа +2')
+    screen_has('Агент отвечает')
     key('c')
     wait('vim.fn.expand("%:t")=="fix.txt"')
     lua("local b=...; vim.api.nvim_buf_set_lines(b,0,-1,false,{'CONCURRENT_UNSAVED'})", other_buf)
@@ -465,8 +475,10 @@ def live_edits(server):
     project_file.write_text('PARENT_SOURCE\n\nAFTER_FIX\n')
     frame['steps'] = [step(project_file.name, 3, 3, 'Обновлённый родитель')]
     current = [step(project_file.name, 1, 1, 'Обновлённое вложение')]
+    answer(conn, explanation, answer='Вот изменённый код')
     answer(conn, q, type='edit_result', reload=True, frames=[frame['steps'], current])
     screen_has('AFTER_FIX')
+    screen_has('f Пауза +2')
     assert lua('return vim.fn.expand("%:t")') == 'fix.txt'
     key('<C-w>j')
     panel('Разбираем: Обновлённый родитель')
@@ -481,7 +493,10 @@ def live_edits(server):
     assert second['question'] == 'Вторая правка' and second['target'] == {
         'file': 'fix.txt', 'first': 1, 'last': 1, 'title': 'Обновлённое вложение',
     }, second
-    panel('Правок в очереди: 1')
+    screen_has('f В работе +1')
+    answer(conn, q, type='edit_waiting')
+    panel('Агент выполняет правку: Вторая правка')
+    screen_has('f Ждёт ответа', visible=False)
     assert not select.select([conn], [], [], 0)[0], 'Two queued edits started together'
     lua("local b=...; vim.api.nvim_buf_set_lines(b,0,-1,false,{'DISCARDED'})", other_buf)
     answer(conn, second, type='edit_result', error='Правка отклонена')
@@ -490,20 +505,24 @@ def live_edits(server):
     third = receive()
     assert third['question'] == 'Третья правка' and third['target']['title'] == 'Обновлённый родитель', third
     answer(conn, third, type='edit_result', reload=True, frames=[frame['steps']], answer='Очередь обработана')
-    panel('Очередь обработана')
+    screen_has('f Готово')
+    screen_has('Очередь обработана')
     assert lua(local_autoread) == before_autoread
 
     key('fОбнови ещё раз<CR>')
     q = receive()
     project_file.write_text('NEXT_SOURCE\n\nAFTER_FIX\n')
     answer(conn, q, type='edit_result', reload=True, error='Модель не обновила маршрут')
+    screen_has('f Ошибка')
+    screen_has('Правка не завершена: Модель не обновила маршрут')
     panel('Показ устарел')
     screen_has('Разбираем: Обновлённый родитель', visible=False)
     key('f<CR>')
     retry = receive()
     assert (retry['type'], retry['question']) == ('edit', q['question']), retry
     frame['steps'] = [step(project_file.name, 1, 1, 'Повторное обновление')]
-    answer(conn, retry, type='edit_result', reload=True, frames=[frame['steps']])
+    answer(conn, retry, type='edit_result', reload=True, frames=[frame['steps']], answer='')
+    screen_has('Правка завершена.')
     panel('Разбираем: Повторное обновление')
     screen_has('NEXT_SOURCE')
     key('fДолгая правка<CR>')

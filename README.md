@@ -32,6 +32,8 @@ Run `omp` from a project root (or from `example/` in this checkout), then enter:
 | `c` | Focus the source; `Ctrl-W j` returns to the panel |
 | `q` | Close the walkthrough |
 
+The `f` button shows the edit status and how many requests are queued (`+N`), even while you read an answer or browse source. The panel shows why an edit is waiting and reports its result.
+
 Use `/teach-save` to keep your place, `/teach-list` to find saved walkthroughs, and `/teach-resume` to reopen one. Browsing is read-only unless you explicitly request an edit.
 
 ## Uninstall
