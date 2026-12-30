@@ -1,10 +1,10 @@
 # omp-teach
 
-Walk through unfamiliar code without leaving Neovim. Oh My Pi (OMP) traces a real code path, highlights each step in the source, and answers follow-up questions in the editor.
+Разбор реального кода в Neovim: OMP проверяет исходники, редактор подсвечивает каждый шаг. Объяснения и вопросы остаются в разборе.
 
-## Install
+## Установка
 
-Tested on macOS with OMP 19.8.15 and Neovim 0.12.4. Put `nvim` on your `PATH` and enable skills and `skills.enableSkillCommands` in OMP.
+Нужны OMP, Neovim 0.12+ в `PATH` и включённые навыки и `skills.enableSkillCommands` в OMP. Для Git-разбора нужен Git 2.43+.
 
 ```sh
 git clone https://github.com/P4ll/omp-teach.git
@@ -12,30 +12,56 @@ cd omp-teach
 sh install.sh
 ```
 
-Run `/reload` in OMP or start a new session. The installer links to this checkout, so keep it in place.
+После установки или обновления откройте новый Neovim и выполните `/reload` в OMP либо запустите новую сессию OMP. При обновлении снова выполните `sh install.sh` из того же каталога: установщик обновит прежние ссылки Teach на этот checkout. При конфликте с чужим файлом, каталогом или ссылкой установка остановится без изменений. Для отдельного профиля используйте `PI_CODING_AGENT_DIR`, `XDG_CONFIG_HOME` и `NVIM_APPNAME`.
 
-## Try it
+## Начать разбор
 
-Run `omp` from a project root (or from `example/` in this checkout), then enter:
+Из Neovim: `<leader>t` на строке функции или по visual-выделению. Сохраните файл и откройте Neovim и OMP с одинаковым рабочим каталогом — корнем проекта. Команда `:TeachHere` (можно с диапазоном) работает и если ваша раскладка уже заняла `<leader>t`; существующие привязки не заменяются. Если открыто несколько сессий в этом проекте, используйте ручной запуск в нужной. Сетевой сервер Neovim не нужен.
+
+Из OMP в корне проекта:
 
 ```text
-/skill:teach Trace a login request from input to response.
+/skill:teach Проследи обработку запроса на вход
+/skill:teach Объясни изменения текущей ветки относительно master
 ```
 
-| Key | Action |
+Обычный короткий разбор открывается целиком. Длинный открывается с первыми проверенными шагами; пока в счётчике `…`, на последнем доступном шаге можно подождать, не закрывая вкладку. При прерывании подготовки остаются проверенные шаги (`*`). Git-разбор сравнивает коммиты от общего предка с указанной базой до `HEAD`, не включает рабочие правки и не разрешает `f`. Если незакоммиченная правка изменила проверенный фрагмент, старый код не показывается. Подойдёт локальная ветка или явная remote-tracking ветка (`origin/main`); Teach не делает fetch.
+
+| Клавиши в панели | Действие |
 | --- | --- |
-| Enter / Backspace | Next / previous step |
-| Tab | Pick a step |
-| `?` | Ask a follow-up question |
-| `g` | Walk through a call under the cursor in the source window |
-| `f` | Request a code change |
-| `c` | Focus the source; `Ctrl-W j` returns to the panel |
-| `q` | Close the walkthrough |
+| `Enter` / `Backspace` | Следующий / предыдущий шаг; на границе вложения — к вызову |
+| `?` / `a` | Задать вопрос / открыть последний ответ или ошибку на этом шаге |
+| `g` / `B` | Разобрать вызов под курсором в окне кода / перейти на любой уровень |
+| `Ctrl-O` / `Ctrl-I` | Назад / вперёд по посещённым шагам и уровням |
+| `t` | Список шагов; `Tab` совпадает с `Ctrl-I` в части терминалов, поэтому используйте `t` для списка |
+| `f` / `F` | Попросить изменить код / посмотреть активный запрос и очередь (`x` отменяет выбранный) |
+| `D` / `R` | Diff последней записанной правки / отчёт и предупреждения |
+| `c` / `Ctrl-W j` | В окно кода / обратно в панель |
+| `Space` | Меню, в том числе `s/d/e/w/b` — быстрые подсказки |
+| `<leader>T` / `:TeachToggle` | Свернуть разбор и вернуть его без обращения к модели |
+| `q` | Закрыть разбор |
 
-The source window shows the current file above the code. The `f` button shows edit status and how many requests are queued (`+N`). In Orca, the first edit opens a pane beside OMP with the edit agent's live tool activity, results, and walkthrough file changes. It is a view of the same worker, not a second edit session. If the pane is unavailable, recent activity and the current file appear above the OMP prompt instead.
+Ответы приходят на исходный шаг и не перебивают чтение. `?…` означает ожидание, `?+` — новый ответ или ошибку на текущем шаге. Вопросы используют основную сессию OMP, по одному за раз; навигация не ждёт ответа. Повторный `g` открывает уже подготовленный вызов с той же позиции. История переходов и кеш вызовов живут в открытом уроке, в том числе свёрнутом.
 
-After closing Teach, run `/teach-resume` in the same OMP session to reopen the last walkthrough at the same step with its nested routes and answers. No save or model call is needed. To keep a walkthrough across OMP sessions, use `/teach-save` and `/teach-list`; `/teach-resume <id>` opens that saved version. If the current session has no walkthrough to reopen, `/teach-resume` opens the latest saved one. Browsing is read-only unless you explicitly request an edit.
+Правки выполняются по одной отдельным агентом. Очередь ждёт сохранения или явного сброса несохранённых буферов. Если отменить правку до запуска `write`, `edit` или `bash`, проверенный урок остаётся на месте, а после остановки агента очередь продолжается. Если запись уже могла произойти, отмена ничего не откатывает: устаревший урок скрывает прежнее объяснение, а очередь ждёт обновления через `f`. Отмена не восстанавливает урок, который уже устарел. `D` показывает изменения текстовых файлов от операций редактирования этого запроса, а не `git diff` всей рабочей копии; для крупных или нетекстовых файлов diff может быть недоступен. В Orca активность агента появляется в соседней панели либо в виджете OMP.
 
-## Uninstall
+После `q` команда `/teach-resume` открывает последний разбор этой сессии без модели. Для хранения между сессиями: `/teach-save`, `/teach-list`, `/teach-resume <id>`; без ID и без последнего разбора открывается самый свежий снимок проекта. `/teach-stop` закрывает текущий разбор из OMP.
 
-Close the walkthrough, run `sh install.sh remove` from the checkout, then run `/reload` in OMP. Restart Neovim if it already loaded Teach.
+## Проверка и удаление
+
+Проверки без сетевых запросов к модели и без пользовательских настроек:
+
+```sh
+python3 tests/test_nvim.py                  # Neovim в PTY с тестовым сокетом; нужен msgpack
+python3 tests/test_nvim.py --offline        # реальный Neovim + OMP с локальным провайдером
+python3 tests/test_nvim.py --installer-only # только установщик
+python3 tests/test_omp.py                   # протокол OMP и тестовый CLI Orca
+python3 tests/test_launch.py                # запуск из Neovim после установки
+bun test ./tests/test_git.ts                # сравнение веток во временных репозиториях
+```
+
+`python3 tests/test_nvim.py --config [DIR]` запускает Neovim с копией указанного конфига, а без `DIR` — с копией вашего обычного конфига. Штатные каталоги данных и состояния не используются; сам конфиг может загружать плагины. Флаг можно сочетать с `--offline` или `--live`.
+
+`python3 tests/test_nvim.py --live` — **сетевой opt-in**: запускает настоящую модель, возможны расходы. Проверяет вопросы в одной сессии, тему из предыдущего сообщения, отмену через `q` и продолжение работы после выхода Neovim. Для выбора модели задайте `TEACH_LIVE_MODEL=провайдер/модель`. OMP использует ключи окружения и временную копию файлов аутентификации и каталога моделей; `TEACH_LIVE_AGENT_DIR` позволяет взять их из отдельного профиля вместо обычного.
+
+Для удаления выполните `sh install.sh remove`, `/reload` в OMP и перезапустите Neovim.
